@@ -22,6 +22,9 @@ export const webauthnOK = () => typeof window.PublicKeyCredential !== 'undefined
 let remoteBase = ''
 let remoteToken = null
 export function setRemoteAuth(base, token) { remoteBase = base || ''; remoteToken = token || null }
+// A Google Apps Script web app (script.google.com/macros/.../exec) is the free sync server: see the
+// comment in api() for why it is treated differently.
+export const isScriptServer = base => { try { return /(^|\.)script\.google\.com$/.test(new URL(base).hostname) } catch { return false } }
 // A Cloudflare Access service token (lib/cf-access.js): sent only to the origin it was entered
 // for, never on a same-origin request, where the browser's own Access session cookie already
 // does the job, and never to a server that merely happens to be paired or typed in.
@@ -60,6 +63,20 @@ function refusal(status, body) {
 
 export async function api(path, opts) {
   const { timeout, ...init } = opts || {}
+  // A Google Apps Script server (sync-script mode): it takes only simple POSTs, no custom headers,
+  // so every call goes as one text/plain POST and the script answers with the real status in its
+  // body. See docs/dev/APPS_SCRIPT_SYNC.md.
+  if (remoteBase && isScriptServer(remoteBase)) {
+    const ms0 = timeout != null ? timeout : (init.method || 'GET').toUpperCase() === 'GET' ? TIMEOUT_GET_MS : TIMEOUT_MS
+    const body0 = init.body ? JSON.parse(init.body) : {}
+    const data = await request(remoteBase, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ path, method: (init.method || 'GET').toUpperCase(), token: remoteToken, body: body0 }),
+    }, ms0)
+    if (data && data.status >= 400) { const e = new Error(data.error || 'HTTP ' + data.status); e.status = data.status; e.data = data; throw e }
+    return data
+  }
   // A phone with no server to talk to: local mode, or a pairing that is gone. There is no
   // relative URL to fall back on here — the WebView's own origin is Capacitor's local asset
   // server, which answers ANY path, PUT included, with index.html and a 200, so a push "landed"
@@ -396,6 +413,16 @@ export function looksLocal(hostname) {
 // Access token goes along when it was entered for that server: without it Access never lets
 // the code through, and to any other server it would be handed to a stranger.
 export async function pairRedeem(serverBase, code, { probeMs = PROBE_MS } = {}) {
+  if (isScriptServer(serverBase)) {
+    // The sync script: one simple POST, and its wrong-code answer carries status 400 in the body.
+    const d = await request(serverBase, {
+      method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ path: '/api/pair/redeem', method: 'POST', body: { code: String(code || '').trim() } })
+    }, TIMEOUT_GET_MS)
+    if (d && d.status === 400) throw failure(t('That code didn’t work. Codes last 5 minutes and work once, so grab a fresh one.'), 'pair-invalid', 400)
+    if (!d || !d.token || !d.user) throw failure(t('The server answered with something other than openGym data.'), 'bad-response', 200)
+    return d
+  }
   let data
   try {
     data = await request(serverBase + '/api/pair/redeem', {
@@ -526,3 +553,26 @@ export async function passwordRegister(name, password, code, email) {
 export async function passwordResetRedeem(name, code, next) {
   return (await post('/api/login/password-reset', { name, code, next })).user
 }
+
+/* ------------------------------------------------ the Google Sheets sync (sync script) -------
+   The web app can keep its data in a Google Sheet through the sync script (api/apps-script/ and
+   docs/dev/APPS_SCRIPT_SYNC.md). The address and token are kept in this browser, so the app is
+   connected again on every visit. */
+const SCRIPT_KEY = 'gym_script_server'
+export async function connectScriptServer(base, code) {
+  const { token, user } = await pairRedeem(base, code)
+  setRemoteAuth(base, token)
+  try { localStorage.setItem(SCRIPT_KEY, JSON.stringify({ base, token, user })) } catch { /* storage refused: connected until reload */ }
+  return user
+}
+export function disconnectScriptServer() {
+  setRemoteAuth('', null)
+  try { localStorage.removeItem(SCRIPT_KEY) } catch { /* nothing to remove */ }
+}
+export function restoreScriptServer() {
+  try {
+    const v = JSON.parse(localStorage.getItem(SCRIPT_KEY) || 'null')
+    if (v && v.base && v.token) setRemoteAuth(v.base, v.token)
+  } catch { /* nothing saved */ }
+}
+restoreScriptServer()
