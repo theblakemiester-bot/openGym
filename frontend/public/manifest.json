@@ -1,6 +1,6 @@
 {
-  "name": "openGym",
-  "short_name": "openGym",
+  "name": "Beef Lab",
+  "short_name": "Beef Lab",
   "description": "Personal gym & body weight tracker",
   "start_url": "./",
   "scope": "./",
